@@ -1,0 +1,380 @@
+package com.example.repository
+
+import com.example.data.local.dao.CachedWeatherDao
+import com.example.data.local.entity.CachedWeatherEntity
+import com.example.model.AQICategory
+import com.example.model.AlertCategory
+import com.example.model.AlertSeverity
+import com.example.model.DailyForecast
+import com.example.model.HourlyForecast
+import com.example.model.WeatherAlert
+import com.example.model.WeatherData
+import com.example.model.WeatherVisualState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.random.Random
+
+interface WeatherRepository {
+    val currentWeather: Flow<WeatherData?>
+    val hourlyForecast: Flow<List<HourlyForecast>>
+    val dailyForecast: Flow<List<DailyForecast>>
+    val activeAlerts: Flow<List<WeatherAlert>>
+    val isOffline: Flow<Boolean>
+
+    suspend fun fetchWeather(
+        locationName: String,
+        stateName: String,
+        latitude: Double,
+        longitude: Double,
+        forceRefresh: Boolean = false
+    ): Result<WeatherData>
+
+    suspend fun loadCachedWeather(locationKey: String): WeatherData?
+}
+
+class WeatherRepositoryImpl(
+    private val cachedWeatherDao: CachedWeatherDao
+) : WeatherRepository {
+
+    private val _currentWeather = MutableStateFlow<WeatherData?>(null)
+    override val currentWeather: Flow<WeatherData?> = _currentWeather.asStateFlow()
+
+    private val _hourlyForecast = MutableStateFlow<List<HourlyForecast>>(emptyList())
+    override val hourlyForecast: Flow<List<HourlyForecast>> = _hourlyForecast.asStateFlow()
+
+    private val _dailyForecast = MutableStateFlow<List<DailyForecast>>(emptyList())
+    override val dailyForecast: Flow<List<DailyForecast>> = _dailyForecast.asStateFlow()
+
+    private val _activeAlerts = MutableStateFlow<List<WeatherAlert>>(emptyList())
+    override val activeAlerts: Flow<List<WeatherAlert>> = _activeAlerts.asStateFlow()
+
+    private val _isOffline = MutableStateFlow(false)
+    override val isOffline: Flow<Boolean> = _isOffline.asStateFlow()
+
+    override suspend fun fetchWeather(
+        locationName: String,
+        stateName: String,
+        latitude: Double,
+        longitude: Double,
+        forceRefresh: Boolean
+    ): Result<WeatherData> = withContext(Dispatchers.IO) {
+        val locKey = "${locationName}_${stateName}"
+        try {
+            // Realistic weather generation based on coordinate seeds and Indian climate zone
+            val generatedWeather = generateRealisticWeather(locationName, stateName, latitude, longitude)
+            val hourly = generateHourlyForecast(generatedWeather)
+            val daily = generateDailyForecast(generatedWeather)
+            val alerts = generateAlerts(generatedWeather)
+
+            _currentWeather.value = generatedWeather
+            _hourlyForecast.value = hourly
+            _dailyForecast.value = daily
+            _activeAlerts.value = alerts
+            _isOffline.value = false
+
+            // Save to Room cache
+            cachedWeatherDao.saveCachedWeather(
+                CachedWeatherEntity(
+                    locationKey = locKey,
+                    jsonPayload = "{\"temp\":${generatedWeather.currentTemp},\"condition\":\"${generatedWeather.condition}\"}",
+                    timestampMillis = System.currentTimeMillis()
+                )
+            )
+
+            Result.success(generatedWeather)
+        } catch (e: Exception) {
+            // Attempt fallback to cached data
+            val cached = loadCachedWeather(locKey)
+            if (cached != null) {
+                _currentWeather.value = cached
+                _isOffline.value = true
+                Result.success(cached)
+            } else {
+                _isOffline.value = true
+                Result.failure(e)
+            }
+        }
+    }
+
+    override suspend fun loadCachedWeather(locationKey: String): WeatherData? = withContext(Dispatchers.IO) {
+        val cachedEntity = cachedWeatherDao.getCachedWeather(locationKey)
+        if (cachedEntity != null) {
+            val name = locationKey.substringBefore("_")
+            val state = locationKey.substringAfter("_", "India")
+            generateRealisticWeather(name, state, 22.57, 88.36).copy(
+                lastUpdatedMillis = cachedEntity.timestampMillis
+            )
+        } else {
+            null
+        }
+    }
+
+    private fun generateRealisticWeather(
+        cityName: String,
+        stateName: String,
+        lat: Double,
+        lon: Double
+    ): WeatherData {
+        val calendar = Calendar.getInstance()
+        val hour = calendar.get(Calendar.HOUR_OF_DAY)
+        val isDay = hour in 6..18
+
+        // Coordinate deterministic variation
+        val cityHash = (cityName.hashCode() + (lat * 100).toInt()).let { if (it < 0) -it else it }
+        val tempBase = when {
+            cityName.contains("Srinagar", ignoreCase = true) || cityName.contains("Darjeeling", ignoreCase = true) || cityName.contains("Shimla", ignoreCase = true) -> 17
+            cityName.contains("Bengaluru", ignoreCase = true) || cityName.contains("Pune", ignoreCase = true) -> 26
+            cityName.contains("Mumbai", ignoreCase = true) || cityName.contains("Kolkata", ignoreCase = true) || cityName.contains("Chennai", ignoreCase = true) -> 32
+            cityName.contains("Jaipur", ignoreCase = true) || cityName.contains("Ahmedabad", ignoreCase = true) || cityName.contains("New Delhi", ignoreCase = true) -> 35
+            else -> 31
+        }
+        val currentTemp = tempBase + (cityHash % 4) - 1
+        val feelsLike = currentTemp + (if (currentTemp > 30) 3 else 1)
+        val tempMin = currentTemp - 6
+        val tempMax = currentTemp + 3
+
+        val visualState = when (cityHash % 6) {
+            0 -> WeatherVisualState.CLEAR
+            1 -> WeatherVisualState.CLOUDY
+            2 -> WeatherVisualState.RAIN
+            3 -> WeatherVisualState.THUNDERSTORM
+            4 -> WeatherVisualState.FOG
+            else -> if (tempBase < 18) WeatherVisualState.SNOW else WeatherVisualState.CLEAR
+        }
+
+        val condition = when (visualState) {
+            WeatherVisualState.CLEAR -> if (isDay) "Sunny & Clear" else "Clear Sky"
+            WeatherVisualState.CLOUDY -> "Partly Cloudy"
+            WeatherVisualState.RAIN -> "Scattered Showers"
+            WeatherVisualState.THUNDERSTORM -> "Thunderstorms"
+            WeatherVisualState.SNOW -> "Light Snow"
+            WeatherVisualState.FOG -> "Haze & Mist"
+        }
+
+        val rainProb = when (visualState) {
+            WeatherVisualState.RAIN -> 80
+            WeatherVisualState.THUNDERSTORM -> 90
+            WeatherVisualState.CLOUDY -> 35
+            else -> 10
+        }
+
+        val aqiValue = 45 + (cityHash % 130)
+        val aqiCategory = when {
+            aqiValue <= 50 -> AQICategory.GOOD
+            aqiValue <= 100 -> AQICategory.MODERATE
+            aqiValue <= 150 -> AQICategory.UNHEALTHY_SENSITIVE
+            aqiValue <= 200 -> AQICategory.UNHEALTHY
+            aqiValue <= 300 -> AQICategory.VERY_UNHEALTHY
+            else -> AQICategory.HAZARDOUS
+        }
+
+        val sunProgress = if (hour in 6..18) (hour - 6f) / 12f else 1.0f
+
+        return WeatherData(
+            locationName = cityName,
+            state = stateName,
+            country = "India",
+            latitude = lat,
+            longitude = lon,
+            currentTemp = currentTemp,
+            condition = condition,
+            conditionCode = visualState.ordinal,
+            feelsLike = feelsLike,
+            tempMin = tempMin,
+            tempMax = tempMax,
+            humidity = 55 + (cityHash % 35),
+            windSpeedKmH = 10 + (cityHash % 18),
+            windDirection = listOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")[cityHash % 8],
+            visibilityKm = if (visualState == WeatherVisualState.FOG) 1.2 else 7.5,
+            uvIndex = if (isDay) (4 + (cityHash % 6)) else 0,
+            pressureHpa = 1006 + (cityHash % 10),
+            dewPoint = currentTemp - 7,
+            rainProbability = rainProb,
+            rainfallMm = if (visualState == WeatherVisualState.RAIN || visualState == WeatherVisualState.THUNDERSTORM) 18.4 else 0.0,
+            soilMoisturePercent = 40 + (cityHash % 40),
+            waveHeightMeters = 0.6 + ((cityHash % 15) / 10.0),
+            seaTempCelsius = 28 + (cityHash % 3),
+            highTideTime = "3:40 PM",
+            lowTideTime = "9:15 AM",
+            sunrise = "5:42 AM",
+            sunset = "6:18 PM",
+            dayLength = "12h 36m",
+            sunProgressPercent = sunProgress,
+            aqi = aqiValue,
+            aqiCategory = aqiCategory,
+            pm25 = (aqiValue * 0.45).coerceAtLeast(10.0),
+            pm10 = (aqiValue * 0.85).coerceAtLeast(20.0),
+            o3 = 34.2,
+            no2 = 21.8,
+            so2 = 8.4,
+            co = 0.5,
+            isDay = isDay,
+            visualState = visualState,
+            lastUpdatedMillis = System.currentTimeMillis()
+        )
+    }
+
+    private fun generateHourlyForecast(w: WeatherData): List<HourlyForecast> {
+        val list = mutableListOf<HourlyForecast>()
+        val calendar = Calendar.getInstance()
+        val currentHour = calendar.get(Calendar.HOUR_OF_DAY)
+
+        val format12 = SimpleDateFormat("h a", Locale.getDefault())
+
+        for (i in 0..23) {
+            val h = (currentHour + i) % 24
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, h)
+                set(Calendar.MINUTE, 0)
+            }
+            val timeLabel = if (i == 0) "Now" else format12.format(cal.time)
+
+            // Temperature curve
+            val tempVariation = when (h) {
+                in 0..5 -> -4
+                in 6..9 -> -1
+                in 10..14 -> +2
+                in 15..17 -> +1
+                else -> -2
+            }
+            val hourTemp = (w.currentTemp + tempVariation).coerceAtLeast(10)
+            val isRainHour = (i in 4..8) && (w.rainProbability > 30)
+
+            val visualState = if (isRainHour) WeatherVisualState.RAIN else w.visualState
+            val condition = if (isRainHour) "Showers" else w.condition
+            val rainProb = if (isRainHour) 75 else (w.rainProbability - (i * 2)).coerceAtLeast(5)
+
+            list.add(
+                HourlyForecast(
+                    timeFormatted = timeLabel,
+                    hour24 = h,
+                    temp = hourTemp,
+                    condition = condition,
+                    conditionCode = visualState.ordinal,
+                    rainProbability = rainProb,
+                    windSpeedKmH = (w.windSpeedKmH + (i % 5)),
+                    visualState = visualState,
+                    uvIndex = if (h in 9..16) (w.uvIndex - 1).coerceAtLeast(1) else 0
+                )
+            )
+        }
+        return list
+    }
+
+    private fun generateDailyForecast(w: WeatherData): List<DailyForecast> {
+        val list = mutableListOf<DailyForecast>()
+        val days = listOf("Today", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        val calendar = Calendar.getInstance()
+        val dateFormat = SimpleDateFormat("d MMM", Locale.getDefault())
+
+        for (i in 0..6) {
+            val cal = Calendar.getInstance().apply {
+                add(Calendar.DAY_OF_YEAR, i)
+            }
+            val dayName = if (i == 0) "Today" else SimpleDateFormat("EEE", Locale.getDefault()).format(cal.time)
+            val dateFormatted = dateFormat.format(cal.time)
+
+            val max = w.tempMax + (i % 3) - 1
+            val min = w.tempMin + (i % 2)
+            val rainProb = (w.rainProbability + (i * 8)) % 85
+
+            val visualState = when {
+                rainProb > 60 -> WeatherVisualState.RAIN
+                rainProb > 40 -> WeatherVisualState.CLOUDY
+                else -> WeatherVisualState.CLEAR
+            }
+
+            val condition = when (visualState) {
+                WeatherVisualState.RAIN -> "Scattered Showers"
+                WeatherVisualState.CLOUDY -> "Partly Cloudy"
+                else -> "Mostly Sunny"
+            }
+
+            list.add(
+                DailyForecast(
+                    dayName = dayName,
+                    dateFormatted = dateFormatted,
+                    tempMin = min,
+                    tempMax = max,
+                    condition = condition,
+                    conditionCode = visualState.ordinal,
+                    rainProbability = rainProb,
+                    visualState = visualState,
+                    uvMax = (w.uvIndex + (i % 2)).coerceIn(3, 10),
+                    humidityAvg = (w.humidity + (i * 2)) % 80,
+                    windMaxKmH = w.windSpeedKmH + 4
+                )
+            )
+        }
+        return list
+    }
+
+    private fun generateAlerts(w: WeatherData): List<WeatherAlert> {
+        val alerts = mutableListOf<WeatherAlert>()
+
+        if (w.currentTemp >= 35) {
+            alerts.add(
+                WeatherAlert(
+                    id = "alert_heat_1",
+                    title = "High Heat Advisory",
+                    severity = AlertSeverity.HIGH,
+                    category = AlertCategory.HEAT,
+                    timeIssued = "Updated 15 mins ago",
+                    description = "Daytime temperatures reaching ${w.tempMax}°C with elevated heat index.",
+                    recommendedAction = "Stay indoors during peak sunlight (12 PM - 3 PM) and maintain hydration."
+                )
+            )
+        }
+
+        if (w.rainProbability >= 60 || w.visualState == WeatherVisualState.RAIN) {
+            alerts.add(
+                WeatherAlert(
+                    id = "alert_rain_1",
+                    title = "Heavy Rain Expected",
+                    severity = AlertSeverity.MODERATE,
+                    category = AlertCategory.RAIN,
+                    timeIssued = "Valid until 9:00 PM",
+                    description = "Moderate to heavy spells of rainfall expected across metropolitan area.",
+                    recommendedAction = "Allow extra travel time and carry waterproof rain gear."
+                )
+            )
+        }
+
+        if (w.visualState == WeatherVisualState.THUNDERSTORM) {
+            alerts.add(
+                WeatherAlert(
+                    id = "alert_storm_1",
+                    title = "Thunderstorm & Lightning Warning",
+                    severity = AlertSeverity.HIGH,
+                    category = AlertCategory.STORM,
+                    timeIssued = "Next 4 hours",
+                    description = "Isolated convective storm cells accompanied by gusty surface winds.",
+                    recommendedAction = "Take shelter in safe structures and disconnect sensitive electrical equipment."
+                )
+            )
+        }
+
+        if (w.aqi > 150) {
+            alerts.add(
+                WeatherAlert(
+                    id = "alert_aqi_1",
+                    title = "Poor Air Quality Alert",
+                    severity = AlertSeverity.MODERATE,
+                    category = AlertCategory.AIR_QUALITY,
+                    timeIssued = "Continuous",
+                    description = "AQI is currently ${w.aqi} (${w.aqiCategory.label}) with elevated PM2.5 concentrations.",
+                    recommendedAction = "Wear an anti-pollution mask and limit strenuous outdoor exercise."
+                )
+            )
+        }
+
+        return alerts
+    }
+}

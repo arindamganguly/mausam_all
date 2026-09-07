@@ -1,0 +1,6 @@
+{
+  "name": "MAUSAM",
+  "description": "Weather, Personalized for You - Complete personalized weather application featuring animated weather environments, personalized activity recommendations, air quality, radar, calendar alerts, and offline support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
