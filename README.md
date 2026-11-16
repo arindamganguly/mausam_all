@@ -1,7 +1,5 @@
 # Mausam
-
 > **Your weather, your work.**
-
 Mausam is a personalized weather application designed around what people actually need from weather information.
 
 Traditional weather applications mainly answer:
